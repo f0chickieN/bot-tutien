@@ -1,11 +1,14 @@
 {
   "name": "minecraft-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js"
   },
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
-    "mineflayer": "^4.0.0"
+    "mineflayer": "^4.34.0"
   }
 }
