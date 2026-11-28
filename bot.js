@@ -10,10 +10,10 @@ try { process.loadEnvFile() } catch (err) { if (err.code !== 'ENOENT') throw err
 const CONFIG = {
   host: process.env.MC_HOST || 'mc.minerua.com',
   port: Number(process.env.MC_PORT || 25565),
-  version: '1.21.10',
-  username: process.env.MC_USERNAME || 'ChicKien',
-  password: process.env.MC_PASSWORD
+  version: '1.21.10'
 }
+
+const START_GAP = 30 // giây giữa lần vào server của 2 tài khoản liên tiếp
 
 // Số slot ở đây đếm từ 0 (slot bạn đếm từ 1 thì trừ đi 1)
 const SLOT = {
@@ -23,26 +23,49 @@ const SLOT = {
   door: 19    // cánh cửa vào máy chủ (ô thứ 20)
 }
 
-if (!CONFIG.password) {
-  console.error('❌ Chưa có mật khẩu. Tạo file .env với dòng: MC_PASSWORD=mat_khau_cua_ban')
+// Tài khoản 1: MC_USERNAME, MC_PASSWORD. Tài khoản 2 trở đi: MC_USERNAME_2, MC_PASSWORD_2, ...
+function loadAccounts () {
+  const list = []
+  for (let i = 1; i <= 10; i++) {
+    const suffix = i === 1 ? '' : `_${i}`
+    const username = (process.env[`MC_USERNAME${suffix}`] || (i === 1 ? 'ChicKien' : '')).trim()
+    const password = process.env[`MC_PASSWORD${suffix}`]
+    if (!username && !password) continue
+    if (!username || !password) {
+      console.error(`⚠️  Bỏ qua tài khoản ${i}: thiếu MC_USERNAME${suffix} hoặc MC_PASSWORD${suffix}`)
+      continue
+    }
+    if (list.some(a => a.username.toLowerCase() === username.toLowerCase())) {
+      console.error(`⚠️  Bỏ qua tài khoản ${i}: tên ${username} bị trùng`)
+      continue
+    }
+    list.push({ username, password, bot: null, failures: 0, stopped: false })
+  }
+  return list
+}
+
+const accounts = loadAccounts()
+if (!accounts.length) {
+  console.error('❌ Chưa có tài khoản nào. Cần khai báo MC_USERNAME và MC_PASSWORD (file .env hoặc biến môi trường).')
   process.exit(1)
 }
 
-let bot = null
-let failures = 0 // số lần kết nối hỏng liên tiếp, dùng để giãn thời gian thử lại
 let stopping = false
 
 const log = (...args) => console.log(`[${new Date().toLocaleTimeString('vi-VN')}]`, ...args)
 
-function createBot () {
+function createBot (account) {
+  const isMain = account === accounts[0]
+  const botLog = (...args) => log(`[${account.username}]`, ...args)
   const current = mineflayer.createBot({
     host: CONFIG.host,
     port: CONFIG.port,
-    username: CONFIG.username,
+    username: account.username,
     version: CONFIG.version,
-    auth: 'offline'
+    auth: 'offline',
+    viewDistance: 'tiny' // tải ít bản đồ để tiết kiệm RAM
   })
-  bot = current
+  account.bot = current
 
   const session = new AbortController() // huỷ mọi việc đang chờ khi mất kết nối
   const { signal } = session
@@ -73,7 +96,7 @@ function createBot () {
   function printWindow (window) {
     for (let i = 0; i < window.inventoryStart; i++) {
       const item = window.slots[i]
-      if (item && !item.name.includes('glass_pane')) log(`    ô ${i + 1}: ${item.name}`)
+      if (item && !item.name.includes('glass_pane')) botLog(`    ô ${i + 1}: ${item.name}`)
     }
   }
 
@@ -84,12 +107,12 @@ function createBot () {
       item = await waitUntil(() => window.slots[slot], 10000, `vật phẩm "${label}"`)
       if (!item.name.includes(expected)) throw new Error(`Ô ${slot + 1} là ${item.name}, không phải ${expected}`)
     } catch (err) {
-      log('📋 Menu đang mở có:')
+      botLog('📋 Menu đang mở có:')
       printWindow(window)
       throw err
     }
     await sleep(1000)
-    log(`🖱️  Chọn ${label} (ô ${slot + 1})`)
+    botLog(`🖱️  Chọn ${label} (ô ${slot + 1})`)
     await current.clickWindow(slot, 0, 0)
   }
 
@@ -102,7 +125,7 @@ function createBot () {
       await sleep(1000)
 
       const opened = waitFor('windowOpen', 5000, 'menu chọn chế độ chơi')
-      log(`🧭 Chuột phải la bàn (lần ${attempt})`)
+      botLog(`🧭 Chuột phải la bàn (lần ${attempt})`)
       current.activateItem()
       try {
         const [window] = await opened
@@ -118,9 +141,9 @@ function createBot () {
 
   async function joinAndCultivate () {
     await sleep(3000)
-    log('🔑 Đăng nhập...')
+    botLog('🔑 Đăng nhập...')
     checkingPassword = true
-    current.chat(`/login ${CONFIG.password}`)
+    current.chat(`/login ${account.password}`)
     await sleep(5000)
     checkingPassword = false
 
@@ -140,25 +163,25 @@ function createBot () {
     await clickSlot(doorMenu, SLOT.door, 'door', 'cánh cửa vào máy chủ')
     await switched
 
-    log('🚪 Đã vào máy chủ Tu Tiên, đợi tải thế giới...')
+    botLog('🚪 Đã vào máy chủ Tu Tiên, đợi tải thế giới...')
     await sleep(8000)
     current.chat('/tuluyen')
     cultivating = true
-    failures = 0
-    log('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
+    account.failures = 0
+    botLog('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
 
     // Nếu sau đó bị chuyển server (bảo trì, bị đẩy về sảnh) thì vào lại từ đầu
     current.on('login', () => {
-      log('⚠️  Bot bị chuyển server, kết nối lại để vào lại Tu Tiên...')
+      botLog('⚠️  Bot bị chuyển server, kết nối lại để vào lại Tu Tiên...')
       current.quit()
     })
   }
 
   current.once('spawn', () => {
-    log('✅ Đã vào sảnh')
+    botLog('✅ Đã vào sảnh')
     joinAndCultivate().catch(err => {
       if (signal.aborted) return
-      log(`❌ ${err.message}`)
+      botLog(`❌ ${err.message}`)
       current.quit()
     })
   })
@@ -171,7 +194,7 @@ function createBot () {
 
   current.on('death', async () => {
     if (!cultivating) return
-    log('💀 Bot chết, hồi sinh rồi tu luyện lại...')
+    botLog('💀 Bot chết, hồi sinh rồi tu luyện lại...')
     try {
       await sleep(8000)
       current.chat('/tuluyen')
@@ -180,49 +203,62 @@ function createBot () {
 
   function stopIfWrongPassword (text) {
     if (!/sai mật khẩu|mật khẩu (không đúng|không chính xác|sai)|(wrong|incorrect) password/i.test(text.normalize('NFC'))) return
-    log('⛔ Server báo sai mật khẩu. Dừng bot để tránh bị khoá. Hãy sửa file .env.')
-    stopping = true
+    botLog('⛔ Server báo sai mật khẩu. Dừng tài khoản này để tránh bị khoá. Hãy kiểm tra lại mật khẩu.')
+    account.stopped = true
     current.quit()
-    process.exitCode = 1
-    input.close()
+    if (accounts.every(a => a.stopped)) input.close()
   }
 
   current.on('messagestr', (message) => {
-    log(`💬 ${message}`)
+    // Khi đã treo máy, chỉ in chat của tài khoản đầu tiên cho đỡ lặp
+    if (isMain || !cultivating) botLog(`💬 ${message}`)
     if (checkingPassword) stopIfWrongPassword(message)
   })
 
   current.on('kicked', (reason) => {
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason)
-    log(`👢 Bị kick: ${text}`)
+    botLog(`👢 Bị kick: ${text}`)
     if (checkingPassword) stopIfWrongPassword(text)
   })
 
-  current.on('error', (err) => log(`❗ Lỗi: ${err.message}`))
+  current.on('error', (err) => botLog(`❗ Lỗi: ${err.message}`))
 
   // Chỉ kết nối lại ở đây (sự kiện 'end' luôn chạy sau lỗi/kick) để không tạo 2 bot
   current.once('end', (reason) => {
     session.abort()
-    if (stopping) return
-    const seconds = Math.min(15 * 2 ** failures, 300)
-    failures++
-    log(`🔁 Mất kết nối (${reason}). Thử lại sau ${seconds}s...`)
-    setTimeout(createBot, seconds * 1000)
+    if (stopping || account.stopped) return
+    // Mỗi tài khoản lệch nhau 10s để không vào lại cùng lúc
+    const seconds = Math.min(15 * 2 ** account.failures, 300) + 10 * accounts.indexOf(account)
+    account.failures++
+    botLog(`🔁 Mất kết nối (${reason}). Thử lại sau ${seconds}s...`)
+    setTimeout(() => createBot(account), seconds * 1000)
   })
 }
 
-// Gõ vào cửa sổ chạy bot để gửi chat/lệnh, ví dụ: /tuluyen
+// Gõ vào cửa sổ chạy bot: "/lenh" gửi bằng tài khoản đầu, "TenTaiKhoan: /lenh" gửi bằng tài khoản đó
 const input = readline.createInterface({ input: process.stdin })
 input.on('line', (line) => {
-  const text = line.trim()
-  if (text && bot?.entity) bot.chat(text)
+  const match = line.trim().match(/^(\w+):\s*(.+)$/)
+  const account = match ? accounts.find(a => a.username.toLowerCase() === match[1].toLowerCase()) : accounts[0]
+  const text = match ? match[2] : line.trim()
+  if (text && account?.bot?.entity) account.bot.chat(text)
 })
 
-process.on('SIGINT', () => {
+function shutdown () {
   log('👋 Tắt bot')
   stopping = true
-  try { bot?.quit() } catch (err) {}
+  for (const account of accounts) {
+    try { account.bot?.quit() } catch (err) {}
+  }
   process.exit(0)
-})
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
 
-createBot()
+// Báo RAM đang dùng mỗi 5 phút để biết còn thêm được tài khoản không
+setInterval(() => {
+  log(`📊 RAM đang dùng: ${Math.round(process.memoryUsage().rss / 1024 / 1024)} MB (${accounts.filter(a => !a.stopped).length} tài khoản)`)
+}, 5 * 60 * 1000).unref()
+
+log(`▶️  Chạy ${accounts.length} tài khoản: ${accounts.map(a => a.username).join(', ')}`)
+accounts.forEach((account, i) => setTimeout(() => createBot(account), i * START_GAP * 1000))
