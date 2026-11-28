@@ -14,6 +14,8 @@ const CONFIG = {
 }
 
 const START_GAP = 30 // giây giữa lần vào server của 2 tài khoản liên tiếp
+// Nếu bộ nhớ JavaScript vượt mức này (MB), cho 1 bot vào lại để giải phóng
+const RECYCLE_HEAP_MB = Number(process.env.RECYCLE_HEAP_MB || 280)
 
 // Số slot ở đây đếm từ 0 (slot bạn đếm từ 1 thì trừ đi 1)
 const SLOT = {
@@ -63,7 +65,12 @@ function createBot (account) {
     username: account.username,
     version: CONFIG.version,
     auth: 'offline',
-    viewDistance: 'tiny' // tải ít bản đồ để tiết kiệm RAM
+    viewDistance: 'tiny', // tải ít bản đồ để tiết kiệm RAM
+    // Tắt các phần thư viện mà bot treo máy không dùng
+    plugins: {
+      particle: false, sound: false, title: false, tablist: false,
+      boss_bar: false, scoreboard: false, team: false
+    }
   })
   account.bot = current
 
@@ -168,6 +175,7 @@ function createBot (account) {
     current.chat('/tuluyen')
     cultivating = true
     account.failures = 0
+    account.cultivatingSince = Date.now()
     botLog('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
 
     // Nếu sau đó bị chuyển server (bảo trì, bị đẩy về sảnh) thì vào lại từ đầu
@@ -188,7 +196,15 @@ function createBot (account) {
 
   // Không đi lại trong lúc proxy đang chuyển server, tránh bị kick
   current._client.on('start_configuration', () => { current.physicsEnabled = false })
-  current.on('login', () => { current.physicsEnabled = true })
+  current.on('login', () => {
+    current.physicsEnabled = true
+    // Thư viện giữ lại 1024 tin chat gần nhất (chỉ để báo cáo người chơi), bot không cần
+    const history = current._client._lastChatHistory
+    if (history) {
+      history.capacity = 0
+      history.length = 0
+    }
+  })
 
   current.on('resourcePack', () => current.acceptResourcePack())
 
@@ -226,6 +242,7 @@ function createBot (account) {
   // Chỉ kết nối lại ở đây (sự kiện 'end' luôn chạy sau lỗi/kick) để không tạo 2 bot
   current.once('end', (reason) => {
     session.abort()
+    account.cultivatingSince = null
     if (stopping || account.stopped) return
     // Mỗi tài khoản lệch nhau 10s để không vào lại cùng lúc
     const seconds = Math.min(15 * 2 ** account.failures, 300) + 10 * accounts.indexOf(account)
@@ -255,10 +272,33 @@ function shutdown () {
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
-// Báo RAM đang dùng mỗi 5 phút để biết còn thêm được tài khoản không
+const toMB = (bytes) => Math.round(bytes / 1024 / 1024)
+const count = (object) => Object.keys(object || {}).length
+
+// Báo RAM mỗi 5 phút, kèm số liệu để tìm chỗ bộ nhớ tăng
 setInterval(() => {
-  log(`📊 RAM đang dùng: ${Math.round(process.memoryUsage().rss / 1024 / 1024)} MB (${accounts.filter(a => !a.stopped).length} tài khoản)`)
+  const memory = process.memoryUsage()
+  log(`📊 RAM ${toMB(memory.rss)} MB | heap ${toMB(memory.heapUsed)} MB | ngoài heap ${toMB(memory.external)} MB`)
+  for (const { username, bot } of accounts) {
+    if (!bot?._client) continue
+    const listeners = (emitter) => emitter.eventNames().reduce((sum, name) => sum + emitter.listenerCount(name), 0)
+    log(`📊 [${username}] thực thể ${count(bot.entities)} | người chơi ${count(bot.players)} | ` +
+      `chunk ${bot.world?.getColumns?.().length ?? 0} | listener ${listeners(bot)}/${listeners(bot._client)}`)
+  }
 }, 5 * 60 * 1000).unref()
+
+// Phòng sập vì đầy bộ nhớ: cho bot treo máy lâu nhất vào lại, tối đa 10 phút một lần
+let lastRecycle = 0
+setInterval(() => {
+  const heap = toMB(process.memoryUsage().heapUsed)
+  if (heap < RECYCLE_HEAP_MB || Date.now() - lastRecycle < 10 * 60 * 1000) return
+  const oldest = accounts.filter(a => a.cultivatingSince).sort((a, b) => a.cultivatingSince - b.cultivatingSince)[0]
+  if (!oldest) return
+  lastRecycle = Date.now()
+  log(`♻️  Heap ${heap} MB, cho ${oldest.username} vào lại để giải phóng bộ nhớ`)
+  oldest.cultivatingSince = null
+  oldest.bot.quit()
+}, 60 * 1000).unref()
 
 log(`▶️  Chạy ${accounts.length} tài khoản: ${accounts.map(a => a.username).join(', ')}`)
 accounts.forEach((account, i) => setTimeout(() => createBot(account), i * START_GAP * 1000))
