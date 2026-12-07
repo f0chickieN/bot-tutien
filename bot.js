@@ -179,7 +179,7 @@ function createBot (account) {
     botLog('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
 
     // Nếu sau đó bị chuyển server (bảo trì, bị đẩy về sảnh) thì vào lại từ đầu
-    current.on('login', () => {
+    current.once('login', () => {
       botLog('⚠️  Bot bị chuyển server, kết nối lại để vào lại Tu Tiên...')
       current.quit()
     })
@@ -242,9 +242,10 @@ function createBot (account) {
   // Chỉ kết nối lại ở đây (sự kiện 'end' luôn chạy sau lỗi/kick) để không tạo 2 bot
   current.once('end', (reason) => {
     session.abort()
+    current.removeAllListeners()
+    account.bot = null
     account.cultivatingSince = null
     if (stopping || account.stopped) return
-    // Mỗi tài khoản lệch nhau 10s để không vào lại cùng lúc
     const seconds = Math.min(15 * 2 ** account.failures, 300) + 10 * accounts.indexOf(account)
     account.failures++
     botLog(`🔁 Mất kết nối (${reason}). Thử lại sau ${seconds}s...`)
@@ -297,7 +298,9 @@ setInterval(() => {
   lastRecycle = Date.now()
   log(`♻️  Heap ${heap} MB, cho ${oldest.username} vào lại để giải phóng bộ nhớ`)
   oldest.cultivatingSince = null
+  if (oldest.bot) {
   oldest.bot.quit()
+}
 }, 60 * 1000).unref()
 
 log(`▶️  Chạy ${accounts.length} tài khoản: ${accounts.map(a => a.username).join(', ')}`)
