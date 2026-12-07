@@ -76,6 +76,19 @@ function createBot (account) {
   })
   account.bot = current
 
+    // Dọn thực thể ảo (sét Thiên Lôi, hologram...) tích tụ trong bot.entities
+  const entityCleaner = setInterval(() => {
+    if (!current.entity) return
+    const keepIds = new Set([String(current.entity.id)])
+    for (const player of Object.values(current.players)) {
+      if (player?.entity?.id != null) keepIds.add(String(player.entity.id))
+    }
+    for (const id of Object.keys(current.entities)) {
+      if (!keepIds.has(id)) delete current.entities[id]
+    }
+  }, 30 * 1000)
+  current.once('end', () => clearInterval(entityCleaner))
+
   const session = new AbortController() // huỷ mọi việc đang chờ khi mất kết nối
   const { signal } = session
   let cultivating = false
