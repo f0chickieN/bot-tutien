@@ -41,7 +41,7 @@ function loadAccounts () {
       console.error(`⚠️  Bỏ qua tài khoản ${i}: tên ${username} bị trùng`)
       continue
     }
-    list.push({ username, password, bot: null, failures: 0, stopped: false })
+    list.push({ username, password, bot: null, failures: 0, stopped: false, cultivatingSince: null })
   }
   return list
 }
@@ -57,6 +57,8 @@ let stopping = false
 const log = (...args) => console.log(`[${new Date().toLocaleTimeString('vi-VN')}]`, ...args)
 
 function createBot (account) {
+  if (stopping || account.stopped) return
+
   const isMain = account === accounts[0]
   const botLog = (...args) => log(`[${account.username}]`, ...args)
   const current = mineflayer.createBot({
@@ -78,6 +80,7 @@ function createBot (account) {
   const { signal } = session
   let cultivating = false
   let checkingPassword = false
+  let respawning = false
 
   const sleep = (ms) => delay(ms, undefined, { signal })
 
@@ -169,6 +172,13 @@ function createBot (account) {
     const switched = waitFor('login', 60000, 'chuyển sang máy chủ Tu Tiên')
     await clickSlot(doorMenu, SLOT.door, 'door', 'cánh cửa vào máy chủ')
     await switched
+    if (signal.aborted) return
+
+    // Đăng ký ngay sau khi sang Tu Tiên để bắt được nếu bị đẩy về sảnh trong lúc chờ tải thế giới
+    current.once('login', () => {
+      botLog('⚠️  Bot bị chuyển server, kết nối lại để vào lại Tu Tiên...')
+      current.quit()
+    })
 
     botLog('🚪 Đã vào máy chủ Tu Tiên, đợi tải thế giới...')
     await sleep(8000)
@@ -177,12 +187,6 @@ function createBot (account) {
     account.failures = 0
     account.cultivatingSince = Date.now()
     botLog('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
-
-    // Nếu sau đó bị chuyển server (bảo trì, bị đẩy về sảnh) thì vào lại từ đầu
-    current.once('login', () => {
-      botLog('⚠️  Bot bị chuyển server, kết nối lại để vào lại Tu Tiên...')
-      current.quit()
-    })
   }
 
   current.once('spawn', () => {
@@ -209,12 +213,16 @@ function createBot (account) {
   current.on('resourcePack', () => current.acceptResourcePack())
 
   current.on('death', async () => {
-    if (!cultivating) return
+    if (!cultivating || respawning) return
+    respawning = true
     botLog('💀 Bot chết, hồi sinh rồi tu luyện lại...')
     try {
       await sleep(8000)
       current.chat('/tuluyen')
-    } catch (err) {}
+    } catch (err) {
+    } finally {
+      respawning = false
+    }
   })
 
   function stopIfWrongPassword (text) {
@@ -243,9 +251,12 @@ function createBot (account) {
   current.once('end', (reason) => {
     session.abort()
     current.removeAllListeners()
+    current.on('error', () => {}) // Giữ lại để tránh crash nếu socket ném lỗi muộn sau khi đóng
+    current._client?.on('error', () => {})
     account.bot = null
     account.cultivatingSince = null
     if (stopping || account.stopped) return
+    // Mỗi tài khoản lệch nhau 10s để không vào lại cùng lúc
     const seconds = Math.min(15 * 2 ** account.failures, 300) + 10 * accounts.indexOf(account)
     account.failures++
     botLog(`🔁 Mất kết nối (${reason}). Thử lại sau ${seconds}s...`)
@@ -259,7 +270,9 @@ input.on('line', (line) => {
   const match = line.trim().match(/^(\w+):\s*(.+)$/)
   const account = match ? accounts.find(a => a.username.toLowerCase() === match[1].toLowerCase()) : accounts[0]
   const text = match ? match[2] : line.trim()
-  if (text && account?.bot?.entity) account.bot.chat(text)
+  if (text && account?.bot?.entity && account.bot.physicsEnabled) {
+    account.bot.chat(text)
+  }
 })
 
 function shutdown () {
@@ -293,14 +306,14 @@ let lastRecycle = 0
 setInterval(() => {
   const heap = toMB(process.memoryUsage().heapUsed)
   if (heap < RECYCLE_HEAP_MB || Date.now() - lastRecycle < 10 * 60 * 1000) return
-  const oldest = accounts.filter(a => a.cultivatingSince).sort((a, b) => a.cultivatingSince - b.cultivatingSince)[0]
+  const oldest = accounts
+    .filter(a => a.cultivatingSince && a.bot)
+    .sort((a, b) => a.cultivatingSince - b.cultivatingSince)[0]
   if (!oldest) return
   lastRecycle = Date.now()
   log(`♻️  Heap ${heap} MB, cho ${oldest.username} vào lại để giải phóng bộ nhớ`)
   oldest.cultivatingSince = null
-  if (oldest.bot) {
   oldest.bot.quit()
-}
 }, 60 * 1000).unref()
 
 log(`▶️  Chạy ${accounts.length} tài khoản: ${accounts.map(a => a.username).join(', ')}`)
