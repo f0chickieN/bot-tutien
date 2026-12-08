@@ -10,8 +10,15 @@ try { process.loadEnvFile() } catch (err) { if (err.code !== 'ENOENT') throw err
 const CONFIG = {
   host: process.env.MC_HOST || 'mc.minerua.com',
   port: Number(process.env.MC_PORT || 25565),
-  version: '1.21.10'
+  version: '1.21.10',
+  // Số chunk bán kính server gửi về. 'tiny' của mineflayer = 6 chunk; Minecraft cho phép tối thiểu 2.
+  viewDistance: Number(process.env.VIEW_DISTANCE) || 'tiny'
 }
+
+// Các tuỳ chọn giảm tải, mặc định TẮT (bot chạy y như cũ). Bật bằng cách đặt biến = 1.
+const AFK_NO_PHYSICS = process.env.AFK_NO_PHYSICS === '1' // đứng yên hẳn khi treo máy, bỏ mô phỏng vật lý 20 lần/giây
+const QUIET_CHAT = process.env.QUIET_CHAT === '1' // tài khoản phụ không nhận chat người chơi khi treo máy
+const PACKET_STATS = process.env.PACKET_STATS === '1' // thống kê gói tin của tài khoản đầu, in mỗi 5 phút
 
 const START_GAP = 30 // giây giữa lần vào server của 2 tài khoản liên tiếp
 // Nếu bộ nhớ JavaScript vượt mức này (MB), cho 1 bot vào lại để giải phóng
@@ -53,6 +60,7 @@ if (!accounts.length) {
 }
 
 let stopping = false
+const packetStats = new Map() // tên gói tin -> { count, bytes }, chỉ dùng khi PACKET_STATS=1
 
 const log = (...args) => console.log(`[${new Date().toLocaleTimeString('vi-VN')}]`, ...args)
 
@@ -67,7 +75,7 @@ function createBot (account) {
     username: account.username,
     version: CONFIG.version,
     auth: 'offline',
-    viewDistance: 'tiny', // tải ít bản đồ để tiết kiệm RAM
+    viewDistance: CONFIG.viewDistance,
     // Tắt các phần thư viện mà bot treo máy không dùng
     plugins: {
       particle: false, sound: false, title: false, tablist: false,
@@ -88,6 +96,19 @@ function createBot (account) {
     }
   }, 30 * 1000)
   current.once('end', () => clearInterval(entityCleaner))
+
+  if (PACKET_STATS && isMain) {
+    current._client.on('packet', (data, meta, buffer) => {
+      const bytes = buffer?.length ?? meta.size ?? 0
+      const entry = packetStats.get(meta.name)
+      if (entry) {
+        entry.count++
+        entry.bytes += bytes
+      } else {
+        packetStats.set(meta.name, { count: 1, bytes })
+      }
+    })
+  }
 
   const session = new AbortController() // huỷ mọi việc đang chờ khi mất kết nối
   const { signal } = session
@@ -162,6 +183,26 @@ function createBot (account) {
     throw new Error('Không mở được menu chọn chế độ chơi')
   }
 
+  // AFK_NO_PHYSICS: đợi 10 giây cho bot rơi chạm đất, rồi nếu đang đứng trên đất thì dừng mô phỏng vật lý.
+  // Bot vẫn gửi vị trí 1 lần/giây như cũ, chỉ không tự tính rơi/va chạm 20 lần/giây nữa.
+  async function freezeWhenSettled () {
+    await sleep(10000)
+    if (cultivating && !respawning && current.entity?.onGround) {
+      current.physicsEnabled = false
+      botLog('🪨 Đứng yên hẳn (AFK_NO_PHYSICS)')
+    }
+  }
+
+  // Sau khi treo máy, áp dụng các tuỳ chọn giảm tải đã bật. Lỗi ở đây không được làm bot thoát.
+  function reduceLoad () {
+    try {
+      if (QUIET_CHAT && !isMain) current.setSettings({ chat: 'commandsOnly' }) // lệnh và thông báo hệ thống vẫn nhận
+    } catch (err) {
+      botLog(`⚠️  Không đổi được cài đặt chat: ${err.message}`)
+    }
+    if (AFK_NO_PHYSICS) freezeWhenSettled().catch(() => {})
+  }
+
   async function joinAndCultivate () {
     await sleep(3000)
     botLog('🔑 Đăng nhập...')
@@ -200,6 +241,7 @@ function createBot (account) {
     account.failures = 0
     account.cultivatingSince = Date.now()
     botLog('🧘 Đã gửi /tuluyen. Bot đang treo máy.')
+    reduceLoad()
   }
 
   current.once('spawn', () => {
@@ -228,6 +270,7 @@ function createBot (account) {
   current.on('death', async () => {
     if (!cultivating || respawning) return
     respawning = true
+    if (AFK_NO_PHYSICS) current.physicsEnabled = true // hồi sinh và rơi chạm đất như bình thường
     botLog('💀 Bot chết, hồi sinh rồi tu luyện lại...')
     try {
       await sleep(8000)
@@ -236,6 +279,7 @@ function createBot (account) {
     } finally {
       respawning = false
     }
+    if (AFK_NO_PHYSICS) freezeWhenSettled().catch(() => {})
   })
 
   function stopIfWrongPassword (text) {
@@ -302,15 +346,31 @@ process.on('SIGTERM', shutdown)
 const toMB = (bytes) => Math.round(bytes / 1024 / 1024)
 const count = (object) => Object.keys(object || {}).length
 
-// Báo RAM mỗi 5 phút, kèm số liệu để tìm chỗ bộ nhớ tăng
+let lastCpu = process.cpuUsage()
+let lastCpuAt = performance.now()
+
+// Báo RAM, CPU mỗi 5 phút, kèm số liệu để tìm chỗ tốn tài nguyên
 setInterval(() => {
   const memory = process.memoryUsage()
-  log(`📊 RAM ${toMB(memory.rss)} MB | heap ${toMB(memory.heapUsed)} MB | ngoài heap ${toMB(memory.external)} MB`)
+  const cpu = process.cpuUsage(lastCpu)
+  const vcpu = (cpu.user + cpu.system) / 1000 / (performance.now() - lastCpuAt)
+  lastCpu = process.cpuUsage()
+  lastCpuAt = performance.now()
+  log(`📊 RAM ${toMB(memory.rss)} MB | heap ${toMB(memory.heapUsed)} MB | ngoài heap ${toMB(memory.external)} MB | ` +
+    `CPU ${vcpu.toFixed(3)} vCPU`)
   for (const { username, bot } of accounts) {
     if (!bot?._client) continue
     const listeners = (emitter) => emitter.eventNames().reduce((sum, name) => sum + emitter.listenerCount(name), 0)
     log(`📊 [${username}] thực thể ${count(bot.entities)} | người chơi ${count(bot.players)} | ` +
-      `chunk ${bot.world?.getColumns?.().length ?? 0} | listener ${listeners(bot)}/${listeners(bot._client)}`)
+      `chunk ${bot.world?.getColumns?.().length ?? 0} | tầm nhìn server ${bot.game?.serverViewDistance ?? '?'} | ` +
+      `listener ${listeners(bot)}/${listeners(bot._client)}`)
+  }
+  if (packetStats.size) {
+    const top = [...packetStats].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 10)
+    const total = [...packetStats.values()].reduce((sum, s) => sum + s.count, 0)
+    log(`📦 [${accounts[0].username}] ${total} gói tin/5 phút, nặng nhất: ` +
+      top.map(([name, s]) => `${name} ${s.count}× ${Math.round(s.bytes / 1024)}KB`).join(' | '))
+    packetStats.clear()
   }
 }, 5 * 60 * 1000).unref()
 
